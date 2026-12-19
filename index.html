@@ -33,7 +33,7 @@
     const CONFIG = {
   "game": "catch-bar",
   "storagePrefix": "boribakery-catch-v1",
-  "sheet": "",
+  "sheet": "https://script.google.com/macros/s/AKfycbzKyYSifCne3GzByYqKqnBHhCIH_3jS49w-egeefYaBG5BatgcIz9bKG3ZvdUg1-PV-/exec",
   "pageTitle": "보리빵을 잡아라! | 보리베이커리",
   "design": {
     "font": {
@@ -207,7 +207,7 @@
     "adWait": "{s}초 뒤 결과 보기",
     "adDone": "결과 보기",
     "adNoLink": "실습용 광고입니다. 실제 매장 연결 주소는 아직 등록되지 않았습니다.",
-    "footerSheet": "고른 상품, 점수, 누른 버튼만 통계로 모아요. 이름과 연락처는 받지 않아요."
+    "footerSheet": "브라우저별 임의 번호로 방문, 선택한 빵, 점수, 광고 클릭, 공유와 공유 링크 유입을 구글 시트에 기록합니다. 이름과 연락처는 받지 않아요."
   },
   "showBack": false
 };
@@ -853,10 +853,26 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
     const byId = (id) => document.getElementById(id);
     const ui = CONFIG.ui;
     const request = new URLSearchParams(location.search);
-    const PLAYER_ID = /^[a-z0-9]{4}$/;
-    const player = playerId();
-    // 보낸 사람: 공유 링크의 from(공유한 손님 번호). 내 링크를 내가 열면 비운다.
-    const sharedFrom = PLAYER_ID.test(request.get("from") ?? "") && request.get("from") !== player ? request.get("from") : "";
+    const visit = CONFIG.sheet && location.protocol !== "file:" && window.crypto?.randomUUID?.();
+    const visitor = visit && visitorId();
+
+    function visitorId() {
+      const key = CONFIG.storagePrefix + ":visitor";
+      const id = crypto.randomUUID();
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved && /^[0-9a-f-]{36}$/.test(saved)) return saved;
+        localStorage.setItem(key, id);
+      } catch { /* 저장을 차단한 경우 이번 방문에서만 사용 */ }
+      return id;
+    }
+
+    function track(kind, data = {}) {
+      if (!visitor || location.protocol === "file:") return;
+      const body = JSON.stringify({id:crypto.randomUUID(), visitor, visit, kind, ...data});
+      fetch(CONFIG.sheet, {method:"POST", mode:"no-cors", credentials:"omit", headers:{"Content-Type":"text/plain;charset=UTF-8"},
+        body, keepalive:true, referrerPolicy:"no-referrer"}).catch(() => {});
+    }
     let preset;
     let phase = "ready";
     let version = 0;
@@ -935,35 +951,6 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       return button;
     }
 
-    function playerId() {
-      // 손님 번호: 기기마다 한 번 만드는 임의 4자. 이름·연락처 대신 이 번호로 누가 누구에게 보냈는지 본다.
-      try {
-        const key = CONFIG.storagePrefix + ":player";
-        let id = localStorage.getItem(key) ?? "";
-        if (!/^[a-z0-9]{4}$/.test(id)) {
-          const letters = "abcdefghijkmnpqrstuvwxyz23456789";
-          id = Array.from({ length:4 }, () => letters[Math.floor(Math.random() * letters.length)]).join("");
-          localStorage.setItem(key, id);
-        }
-        return id;
-      } catch {
-        return "";
-      }
-    }
-
-    function sendRecord(event, card) {
-      // 시트 기록: CONFIG.sheet(…/exec 주소)가 있을 때만 한 줄을 보낸다. 실패해도 손님 화면은 그대로 진행한다.
-      if (!CONFIG.sheet || !card) return;
-      const body = JSON.stringify({
-        game:CONFIG.game, event, player, from:sharedFrom, via:incoming().source, product:card.product, score:card.score
-      });
-      try {
-        fetch(CONFIG.sheet, { method:"POST", mode:"no-cors", keepalive:true, headers:{ "Content-Type":"text/plain" }, body }).catch(() => {});
-      } catch {
-        // 주소가 잘못돼도 게임은 계속한다.
-      }
-    }
-
     function incoming() {
       const source = request.get("via");
       const requestedPreset = request.get("p") ?? CONFIG.presets[0].id;
@@ -998,7 +985,7 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       const currentVersion = version;
       phase = "done";
       latestResult = card;
-      sendRecord("게임 끝", card);
+      track("score", {round:roundId, score:card.score, product:card.product});
       const origin = completedPresets.has(preset.id) ? { source:"replay", ref_code:null } : incoming();
       completedPresets.add(preset.id);
       const entry = {
@@ -1052,7 +1039,9 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       byId("ad-note").textContent = "";
       cta.onclick = (event) => {
         // 광고 버튼: 누르면 시트에 ‘광고 클릭’ 한 줄, link가 있으면 새 창으로 연다.
-        if (!clicked) sendRecord("광고 클릭", latestResult);
+        if (!clicked) {
+          track("ad_click", {round:roundId, linked:Boolean(ad.link)});
+        }
         clicked = true;
         if (!ad.link) {
           event.preventDefault();
@@ -1077,7 +1066,9 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       const currentVersion = version;
       const url = new URL(location.href);
       const params = { p:preset.id, via:"share", r:latestResult.ref };
-      if (player) params.from = player;
+      const sharing = {round:roundId, share:visit ? crypto.randomUUID() : undefined};
+      if (sharing.share) params.sid = sharing.share;
+      track("share_attempt", sharing);
       url.search = new URLSearchParams(params).toString();
       url.hash = "";
       const message = { title:preset.brand, text:latestResult.title + " · " + preset.shareText, url:url.href };
@@ -1085,7 +1076,7 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       if (!local && navigator.share) {
         try {
           await navigator.share(message);
-          sendRecord("공유", latestResult);
+          track("share_native", sharing);
           if (version === currentVersion) byId("share-status").textContent = ui.shared;
           return;
         } catch (error) {
@@ -1098,7 +1089,7 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
       if (version !== currentVersion) return;
       try {
         await navigator.clipboard.writeText(url.href);
-        sendRecord("공유", latestResult);
+        track("share_copy", sharing);
         if (version === currentVersion) byId("share-status").textContent = local ? ui.localCopied : ui.copied;
       } catch {
         if (version !== currentVersion) return;
@@ -1106,7 +1097,7 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
         input.value = url.href;
         byId("manual-copy").hidden = false;
         input.select();
-        sendRecord("공유", latestResult);
+        track("share_manual", sharing);
         byId("share-status").textContent = local ? ui.localManual : ui.manual;
       }
     }
@@ -1177,7 +1168,6 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
     })) byId(id).textContent = ui[key];
     byId("preset-switch").hidden = !CONFIG.showPresetSwitch;
     byId("back").hidden = CONFIG.showBack === false;
-    if (CONFIG.sheet) byId("footer").textContent = ui.footerSheet;
     applyDesign(CONFIG.design ?? {});
     byId("operator").hidden = !CONFIG.showOperatorView;
     CONFIG.presets.forEach((item, index) => {
@@ -1208,6 +1198,11 @@ dialog{width:min(calc(100% - 32px),430px);border:1px solid #E5DCCD;background:#F
     byId("header-brand").addEventListener("click", event => {event.preventDefault(); resetRound(); showStep("intro");});
     const requested = CONFIG.showPresetSwitch ? CONFIG.presets.findIndex((item) => item.id === request.get("p")) : -1;
     selectPreset(Math.max(0, requested));
+    if (visitor && location.protocol !== "file:") {
+      byId("footer").textContent = ui.footerSheet;
+      const sid = request.get("sid");
+      track("visit", {share:request.get("via") === "share" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(sid ?? "") ? sid : null});
+    }
   </script>
 </body>
 </html>
